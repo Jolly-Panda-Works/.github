@@ -6,14 +6,6 @@ on:
       tag:
         type: string
         required: true
-      release_patterns:
-        description: Release asset patterns, one per line
-        type: string
-        default: "*.apk"
-      artifact_pattern:
-        description: Send files from matching artifacts in the current run instead of a release
-        type: string
-        default: ""
     secrets:
       TELEGRAM_BOT_TOKEN:
         required: true
@@ -29,101 +21,27 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
-      RELEASE_PATTERNS: ${{ inputs.release_patterns }}
-      ARTIFACT_PATTERN: ${{ inputs.artifact_pattern }}
       BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
-      - name: Check Telegram configuration
-        shell: bash
+      - name: Send Pages link
         run: |
-          if [[ -z "$BOT" || -z "$CHAT" ]]; then
-            echo "::error::Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID for the calling repository."
-            exit 1
+          PAGES=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url 2>/dev/null || true)
+          if [ -n "$PAGES" ]; then
+            curl -s "https://api.telegram.org/bot${BOT}/sendMessage" \
+              --data-urlencode "chat_id=${CHAT}" \
+              --data-urlencode "text=🌐 ${GITHUB_REPOSITORY} ${TAG}
+          ${PAGES}"
           fi
 
-      - name: Download build artifacts
-        if: inputs.artifact_pattern != ''
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ${{ inputs.artifact_pattern }}
-          path: out
-
-      - name: Send build outputs
-        shell: bash
+      - name: Send APK files
         run: |
-          telegram() {
-            local method=$1 response delay attempt
-            shift
-            for attempt in 1 2 3; do
-              if response=$(curl --silent --fail-with-body --connect-timeout 15 --max-time 300 \
-                  "https://api.telegram.org/bot${BOT}/$method" "$@") &&
-                  jq -e '.ok == true' <<< "$response" > /dev/null; then
-                return 0
-              fi
-
-              delay=$(jq -r '.parameters.retry_after // 0' <<< "$response" 2>/dev/null || true)
-              if [[ "$attempt" != 3 && "$delay" =~ ^[0-9]+$ ]] && (( delay > 0 && delay <= 60 )); then
-                sleep "$delay"
-              else
-                echo "::error::Telegram $method failed (API code $(jq -r '.error_code // "unknown"' <<< "$response" 2>/dev/null || true))."
-                return 1
-              fi
-            done
-          }
-
-          if [[ -z "$ARTIFACT_PATTERN" ]]; then
-            release=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,url)
-            if jq -e '.isDraft' <<< "$release" > /dev/null; then
-              echo "::error::Release $TAG is still a draft."
-              exit 1
-            fi
-            download_url=$(jq -r '.url' <<< "$release")
-            patterns=()
-            while IFS= read -r pattern; do
-              [[ -z "$pattern" ]] || patterns+=(--pattern "$pattern")
-            done <<< "$RELEASE_PATTERNS"
-            if (( ${#patterns[@]} == 0 )); then
-              echo "::error::No release asset patterns were provided."
-              exit 1
-            fi
-            gh release download "$TAG" -R "$GITHUB_REPOSITORY" "${patterns[@]}" --dir out
-          else
-            download_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID#artifacts"
-          fi
-
-          mapfile -d '' -t files < <(find out -type f -print0 | sort -z)
-          if (( ${#files[@]} == 0 )); then
-            echo "::error::No build outputs found for $TAG."
-            exit 1
-          fi
-
-          failed=0
-          for file in "${files[@]}"; do
-            name=${file##*/}
-            echo "Sending $name"
-            # The hosted Bot API accepts documents up to 50 MB.
-            if (( $(stat -c %s -- "$file") <= 50000000 )); then
-              telegram sendDocument \
-                --form-string "chat_id=$CHAT" \
-                --form "document=@$file" \
-                --form-string "caption=📦 $GITHUB_REPOSITORY $TAG · $name" || failed=1
-            else
-              telegram sendMessage \
-                --data-urlencode "chat_id=$CHAT" \
-                --data-urlencode "text=📦 $GITHUB_REPOSITORY $TAG · $name
-          $download_url" || failed=1
-            fi
-            sleep 1
+          mkdir out
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "*.apk" -D out || true
+          for f in out/*.apk; do
+            [ -e "$f" ] || continue
+            curl -s "https://api.telegram.org/bot${BOT}/sendDocument" \
+              -F chat_id="${CHAT}" \
+              -F document=@"$f" \
+              -F caption="📦 ${GITHUB_REPOSITORY} ${TAG}"
           done
-
-          if [[ -z "$ARTIFACT_PATTERN" ]]; then
-            pages=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url 2>/dev/null || true)
-            if [[ -n "$pages" ]]; then
-              telegram sendMessage \
-                --data-urlencode "chat_id=$CHAT" \
-                --data-urlencode "text=🌐 $GITHUB_REPOSITORY $TAG
-          $pages" || failed=1
-            fi
-          fi
-          exit "$failed"
